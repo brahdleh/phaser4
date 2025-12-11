@@ -223,8 +223,9 @@ export function calculateTimeConstant(
 export function calculateEstimates(state: SimulationState): KineticEstimates {
   const { N, N0, totalEnergy, escapeVelocity, boxHeight, elapsedTime } = state;
   
-  // Temperature: average kinetic energy per particle
-  const temperature = N > 0 ? totalEnergy / N : 0;
+  // Temperature: convert from simulation's <v²> to kinetic theory T where <v²> = 2T
+  // Simulation reports totalEnergy = sum of v², so avg = <v²> = 2T
+  const temperature = N > 0 ? totalEnergy / (2 * N) : 0;
   
   // Thermal speed: v_th = √(2T)
   const vTh = thermalSpeed(temperature);

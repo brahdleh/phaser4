@@ -4,7 +4,7 @@ import { calculateEstimates, formatNumber, formatTime, type SimulationState } fr
 export function menu(): Phaser.Types.Scenes.SettingsConfig | Phaser.Types.Scenes.CreateSceneFromObjectConfig {
   const size = 16;
   const count = 100;
-  const speed = 200;
+  const speed = 300;
   const maxSpeed = speed * 8;
   
   // Evaporation boundary settings
