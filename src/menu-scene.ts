@@ -1,238 +1,277 @@
 import 'phaser';
-import { calculateEstimates, formatNumber, formatTime, type SimulationState } from './kinetic-theory.js';
+import { PHYSICS, UNITS, ELEMENTS, PLANETS, type Element } from './physics-constants.js';
 
 export function menu(): Phaser.Types.Scenes.SettingsConfig | Phaser.Types.Scenes.CreateSceneFromObjectConfig {
-  const size = 16;
-  const count = 100;
-  const speed = 300;
-  const maxSpeed = speed * 8;
+  // ═══════════════════════════════════════════════════════════════════════════════
+  // SIMULATION CONFIGURATION
+  // ═══════════════════════════════════════════════════════════════════════════════
   
-  // Evaporation boundary settings
-  const boundaryY = 80; // Y position of the evaporation boundary
-  const escapeVelocity = -300; // Minimum upward velocity to break through (negative = upward)
+  // Select planet (Earth-like for now)
+  const planet = PLANETS.EARTH_LIKE;
   
-  // Energy/temperature settings
-  const initialTemperature = speed * speed * 2; // Starting average kinetic energy per particle
-  let targetTotalEnergy = initialTemperature * count; // Total system energy - decreases as particles escape
+  // Particle settings
+  const particleSize = 12;
+  const particleCount = 150; // Smaller number for atmospheric escape simulation
   
-  let sprites: Phaser.Physics.Arcade.Sprite[] = [];
+  // Visual planet settings
+  const planetCenterY = 700; // Center below visible canvas
+  const planetRadius = 800; // Large radius so we see a gentle curve
+  const atmosphereHeight = 400; // Height of atmosphere layer
+  const exosphereY = planetCenterY - planetRadius - atmosphereHeight; // Where particles can escape
+  
+  // State management
+  let particles: Phaser.Physics.Arcade.Sprite[] = [];
   let escapedCount = 0;
-  let statsText: Phaser.GameObjects.Text;
-  let boundaryLine: Phaser.GameObjects.Graphics;
-  let boundaryGlow: Phaser.GameObjects.Graphics;
+  let elapsedTime = 0; // Simulation time in seconds
   
-  // Kinetic theory estimation panel
+  // UI elements
+  let statsText: Phaser.GameObjects.Text;
+  let planetSurface: Phaser.GameObjects.Graphics;
+  let atmosphereGradient: Phaser.GameObjects.Graphics;
   let estimationPanel: Phaser.GameObjects.Graphics;
   
-  // Throttling
+  // Throttling for performance
   const updateInterval = 60; // ~1 second at 60fps
   let frameCount = 0;
 
-  // Calculate velocity statistics for remaining particles
-  function getVelocityStats(): { avgSpeed: number; stdDev: number;} {
-    if (sprites.length === 0) return { avgSpeed: 0, stdDev: 0 };
+  // ═══════════════════════════════════════════════════════════════════════════════
+  // HELPER FUNCTIONS
+  // ═══════════════════════════════════════════════════════════════════════════════
+  
+  /** Calculate escape velocity at exosphere (m/s) */
+  function calculateEscapeVelocity(): number {
+    return Math.sqrt(2 * PHYSICS.G * planet.mass / (planet.radius + atmosphereHeight));
+  }
+  
+  /** Calculate scale height of atmosphere (m) */
+  function calculateScaleHeight(): number {
+    // H = k_B * T / (m * g)
+    // Using average molecular mass from planet composition
+    const avgMass = getAverageMolecularMass();
+    const g = PHYSICS.G * planet.mass / (planet.radius ** 2);
+    return (PHYSICS.k_B * planet.temperature) / (avgMass * g);
+  }
+  
+  /** Get average molecular mass from planet composition (kg) */
+  function getAverageMolecularMass(): number {
+    let totalMass = 0;
+    let totalFraction = 0;
     
-    const speeds: number[] = [];
+    for (const [symbol, fraction] of Object.entries(planet.composition)) {
+      const element = ELEMENTS[symbol];
+      if (element) {
+        totalMass += element.mass * PHYSICS.u * fraction;
+        totalFraction += fraction;
+      }
+    }
     
-    for (const sprite of sprites) {
-      const body = sprite.body as Phaser.Physics.Arcade.Body;
+    return totalFraction > 0 ? totalMass / totalFraction : 28 * PHYSICS.u; // Default to N2
+  }
+  
+  /** Get velocity statistics for display */
+  function getVelocityStats(): { avgSpeed: number; maxSpeed: number } {
+    if (particles.length === 0) return { avgSpeed: 0, maxSpeed: 0 };
+    
+    let totalSpeed = 0;
+    let maxSpeed = 0;
+    
+    for (const particle of particles) {
+      const body = particle.body as Phaser.Physics.Arcade.Body;
       if (body) {
-        speeds.push(body.velocity.length());
+        const speed = body.velocity.length();
+        totalSpeed += speed;
+        maxSpeed = Math.max(maxSpeed, speed);
       }
     }
     
-    const avgSpeed = speeds.reduce((a, b) => a + b, 0) / speeds.length;
-    const variance = speeds.reduce((sum, s) => sum + (s - avgSpeed) ** 2, 0) / speeds.length;
-    const stdDev = Math.sqrt(variance);
-    
-    return { avgSpeed, stdDev };
-  }
-
-  // Calculate total system energy
-  function getTotalEnergy(): number {
-    let energy = 0;
-    for (const sprite of sprites) {
-      const body = sprite.body as Phaser.Physics.Arcade.Body;
-      if (body) {
-        energy += body.velocity.x ** 2 + body.velocity.y ** 2;
-      }
-    }
-    return energy;
-  }
-
-  // Calculate temperature (average kinetic energy per particle)
-  function getTemperature(): number {
-    if (sprites.length === 0) return 0;
-    return getTotalEnergy() / sprites.length;
-  }
-
-  // Clamp velocities to maxSpeed and return excess energy
-  function clampVelocitiesAndGetExcess(): number {
-    let excessEnergy = 0;
-    
-    for (const sprite of sprites) {
-      const body = sprite.body as Phaser.Physics.Arcade.Body;
-      if (!body) continue;
-      
-      const currentSpeed = body.velocity.length();
-      if (currentSpeed > maxSpeed) {
-        // Calculate excess energy before clamping
-        const currentEnergy = currentSpeed * currentSpeed;
-        const clampedEnergy = maxSpeed * maxSpeed;
-        excessEnergy += currentEnergy - clampedEnergy;
-        
-        // Clamp the velocity
-        body.velocity.normalize().scale(maxSpeed);
-      }
-    }
-    
-    return excessEnergy;
-  }
-
-  // Distribute energy evenly across all particles (only those below boundary)
-  function distributeEnergy(energyToAdd: number): void {
-    // Only distribute to particles still in the liquid phase
-    const eligibleSprites = sprites.filter(s => s.getData('belowBoundary'));
-    if (eligibleSprites.length === 0 || energyToAdd <= 0) return;
-    
-    const energyPerParticle = energyToAdd / eligibleSprites.length;
-    
-    for (const sprite of eligibleSprites) {
-      const body = sprite.body as Phaser.Physics.Arcade.Body;
-      if (!body) continue;
-      
-      const currentEnergy = body.velocity.x ** 2 + body.velocity.y ** 2;
-      const newEnergy = currentEnergy + energyPerParticle;
-      
-      if (currentEnergy > 0) {
-        const scaleFactor = Math.sqrt(newEnergy / currentEnergy);
-        body.velocity.x *= scaleFactor;
-        body.velocity.y *= scaleFactor;
-      } else {
-        // If particle is stationary, give it random velocity
-        const newSpeed = Math.sqrt(energyPerParticle);
-        const angle = Math.random() * Math.PI * 2;
-        body.velocity.x = Math.cos(angle) * newSpeed;
-        body.velocity.y = Math.sin(angle) * newSpeed;
-      }
-    }
-  }
-
-  // Maintain system energy - add energy if below target total
-  function maintainEnergy(): void {
-    if (sprites.length === 0) return;
-    
-    const currentEnergy = getTotalEnergy();
-    
-    // Only add energy if below target (let 0.99 bounce handle excess)
-    if (currentEnergy < targetTotalEnergy) {
-      const energyDeficit = targetTotalEnergy - currentEnergy;
-      distributeEnergy(energyDeficit);
-    }
+    return {
+      avgSpeed: totalSpeed / particles.length,
+      maxSpeed
+    };
   }
 
 
   return {
     key: 'MenuScene',
     preload() {
-      // Create particle texture with gradient
-      const graphics = this.make.graphics();
-      graphics.fillStyle(0x00aaff, 0.6);
-      graphics.fillCircle(size / 2, size / 2, size / 2);
-      graphics.fillStyle(0x88ddff, 0.4);
-      graphics.fillCircle(size / 2 - 2, size / 2 - 2, size / 4);
-      graphics.generateTexture('particle', size, size);
-      graphics.destroy();
+      // Create particle textures for different elements
+      for (const [symbol, element] of Object.entries(ELEMENTS)) {
+        const graphics = this.make.graphics();
+        graphics.fillStyle(element.color, 0.7);
+        graphics.fillCircle(particleSize / 2, particleSize / 2, particleSize / 2);
+        graphics.fillStyle(element.color, 0.4);
+        graphics.fillCircle(particleSize / 2 - 2, particleSize / 2 - 2, particleSize / 4);
+        graphics.generateTexture(`particle_${symbol}`, particleSize, particleSize);
+        graphics.destroy();
+      }
     },
     create() {
-      sprites = [];
+      particles = [];
       escapedCount = 0;
+      elapsedTime = 0;
 
-      // Dark gradient background
+      // ═══════════════════════════════════════════════════════════════════════════
+      // BACKGROUND - Deep space
+      // ═══════════════════════════════════════════════════════════════════════════
       const bg = this.add.graphics();
-      bg.fillGradientStyle(0x0a0a1a, 0x0a0a1a, 0x1a1a3a, 0x1a1a3a, 1);
+      bg.fillGradientStyle(0x000010, 0x000010, 0x0a0a1a, 0x0a0a2a, 1);
       bg.fillRect(0, 0, 800, 600);
-
-      // Create the boundary glow effect
-      boundaryGlow = this.add.graphics();
-      boundaryGlow.lineStyle(12, 0xff6600, 0.15);
-      boundaryGlow.lineBetween(0, boundaryY, 800, boundaryY);
-      boundaryGlow.lineStyle(6, 0xff8800, 0.25);
-      boundaryGlow.lineBetween(0, boundaryY, 800, boundaryY);
-
-      // Create the boundary line
-      boundaryLine = this.add.graphics();
-      boundaryLine.lineStyle(2, 0xff4400, 0.8);
-      boundaryLine.lineBetween(0, boundaryY, 800, boundaryY);
       
-      // Dashed pattern overlay
-      boundaryLine.lineStyle(2, 0xffaa00, 0.6);
-      for (let x = 0; x < 800; x += 20) {
-        boundaryLine.lineBetween(x, boundaryY, x + 10, boundaryY);
+      // Add some stars
+      for (let i = 0; i < 100; i++) {
+        const x = Math.random() * 800;
+        const y = Math.random() * 400;
+        const brightness = 0.3 + Math.random() * 0.7;
+        const star = this.add.circle(x, y, Math.random() * 1.5, 0xffffff, brightness);
       }
 
-      // Boundary label
-      this.add.text(10, boundaryY - 25, 'EVAPORATION BOUNDARY', {
+      // ═══════════════════════════════════════════════════════════════════════════
+      // PLANET SURFACE - Earth-like with curved horizon
+      // ═══════════════════════════════════════════════════════════════════════════
+      planetSurface = this.add.graphics();
+      
+      // Draw planet surface (large circle, we only see the top curve)
+      planetSurface.fillStyle(0x1a4a2a, 1); // Earth green
+      planetSurface.fillCircle(400, planetCenterY, planetRadius);
+      
+      // Add surface detail - ocean blue patches
+      planetSurface.fillStyle(0x0a3a5a, 0.7);
+      planetSurface.fillCircle(200, planetCenterY - 50, planetRadius * 0.3);
+      planetSurface.fillCircle(600, planetCenterY + 20, planetRadius * 0.4);
+      
+      // Add continents (lighter green)
+      planetSurface.fillStyle(0x2a5a3a, 0.8);
+      planetSurface.fillCircle(350, planetCenterY - 20, planetRadius * 0.25);
+      planetSurface.fillCircle(500, planetCenterY - 80, planetRadius * 0.2);
+
+      // ═══════════════════════════════════════════════════════════════════════════
+      // ATMOSPHERE GRADIENT - Multiple layers
+      // ═══════════════════════════════════════════════════════════════════════════
+      atmosphereGradient = this.add.graphics();
+      
+      // Troposphere (lowest, thickest)
+      atmosphereGradient.fillStyle(0x4488cc, 0.15);
+      atmosphereGradient.fillCircle(400, planetCenterY, planetRadius + 50);
+      
+      // Stratosphere
+      atmosphereGradient.fillStyle(0x6699dd, 0.10);
+      atmosphereGradient.fillCircle(400, planetCenterY, planetRadius + 120);
+      
+      // Mesosphere
+      atmosphereGradient.fillStyle(0x88aaee, 0.06);
+      atmosphereGradient.fillCircle(400, planetCenterY, planetRadius + 200);
+      
+      // Thermosphere
+      atmosphereGradient.fillStyle(0xaaccff, 0.03);
+      atmosphereGradient.fillCircle(400, planetCenterY, planetRadius + 300);
+      
+      // Exosphere boundary (where particles can escape)
+      const exosphereGraphics = this.add.graphics();
+      exosphereGraphics.lineStyle(1, 0xff4444, 0.3);
+      for (let angle = 0; angle < Math.PI; angle += 0.05) {
+        const x1 = 400 + Math.cos(angle) * (planetRadius + atmosphereHeight);
+        const y1 = planetCenterY + Math.sin(angle) * (planetRadius + atmosphereHeight);
+        const x2 = 400 + Math.cos(angle + 0.05) * (planetRadius + atmosphereHeight);
+        const y2 = planetCenterY + Math.sin(angle + 0.05) * (planetRadius + atmosphereHeight);
+        if (y1 < 600 && y2 < 600) {
+          exosphereGraphics.lineBetween(x1, y1, x2, y2);
+        }
+      }
+
+      // ═══════════════════════════════════════════════════════════════════════════
+      // PLANET INFO DISPLAY
+      // ═══════════════════════════════════════════════════════════════════════════
+      this.add.text(10, 10, `🌍 ${planet.name}`, {
+        fontSize: '18px',
+        fontFamily: 'monospace',
+        color: '#4af0ff',
+        fontStyle: 'bold',
+      });
+      
+      const escVel = calculateEscapeVelocity();
+      const scaleH = calculateScaleHeight();
+      
+      this.add.text(10, 35, 
+        `Mass: ${(planet.mass / UNITS.EARTH_MASS).toFixed(2)} M⊕  |  ` +
+        `Radius: ${(planet.radius / UNITS.EARTH_RADIUS).toFixed(2)} R⊕  |  ` +
+        `Temp: ${planet.temperature} K`, {
         fontSize: '11px',
         fontFamily: 'monospace',
-        color: '#ff8844',
+        color: '#88ccff',
       });
-
-      // Escape velocity indicator
-      this.add.text(10, boundaryY + 5, `escape velocity: ${Math.abs(escapeVelocity)}`, {
-        fontSize: '10px',
+      
+      this.add.text(10, 52,
+        `Escape Velocity: ${(escVel / 1000).toFixed(2)} km/s  |  ` +
+        `Scale Height: ${(scaleH / 1000).toFixed(1)} km`, {
+        fontSize: '11px',
         fontFamily: 'monospace',
-        color: '#886644',
+        color: '#88ccff',
       });
 
-      // Set world bounds - open at the top, closed at bottom (above estimation panel)
-      this.physics.world.setBounds(0, -200, 800, 620, true, true, false, true);
-
-      // Create particles in the lower region (liquid phase) - above the estimation panel
-      for (let i = 0; i < count; i++) {
-        const x = Phaser.Math.Between(size, 800 - size);
-        const y = Phaser.Math.Between(boundaryY + size + 50, 390 - size); // Stay above estimation panel
-        const sprite = this.physics.add.sprite(x, y, 'particle');
-        sprite.setBlendMode(Phaser.BlendModes.ADD);
+      // ═══════════════════════════════════════════════════════════════════════════
+      // CREATE PARTICLES - Mixed composition from planet atmosphere
+      // ═══════════════════════════════════════════════════════════════════════════
+      
+      // Set world bounds - particles can escape through the top
+      this.physics.world.setBounds(0, -500, 800, 900, true, true, false, false);
+      
+      // Create particles based on planet composition
+      const compositionEntries = Object.entries(planet.composition);
+      
+      for (let i = 0; i < particleCount; i++) {
+        // Select element based on composition probabilities
+        let random = Math.random();
+        let selectedSymbol = compositionEntries[0][0];
         
-        // Use circular distribution (polar coords) to avoid diagonal bias
+        for (const [symbol, fraction] of compositionEntries) {
+          random -= fraction;
+          if (random <= 0) {
+            selectedSymbol = symbol;
+            break;
+          }
+        }
+        
+        const element = ELEMENTS[selectedSymbol];
+        if (!element) continue;
+        
+        // Spawn particles in the atmosphere (not too close to surface or exosphere)
+        const x = Phaser.Math.Between(particleSize * 2, 800 - particleSize * 2);
+        const y = Phaser.Math.Between(250, 380); // Mid-atmosphere region
+        
+        const particle = this.physics.add.sprite(x, y, `particle_${selectedSymbol}`);
+        particle.setBlendMode(Phaser.BlendModes.ADD);
+        particle.setData('element', selectedSymbol);
+        particle.setData('mass', element.mass);
+        
+        // Initial random velocity (thermal motion)
         const angle = Math.random() * Math.PI * 2;
-        const magnitude = Math.sqrt(Math.random()) * speed; // sqrt for uniform disk distribution
-        sprite.setVelocity(
-          Math.cos(angle) * magnitude,
-          Math.sin(angle) * magnitude
+        const speed = 50 + Math.random() * 150; // Placeholder speeds for now
+        particle.setVelocity(
+          Math.cos(angle) * speed,
+          Math.sin(angle) * speed
         );
-        sprite.setBounce(0.99); // Slightly inelastic to prevent energy accumulation
-        sprite.setCollideWorldBounds(true);
         
-        // Store data for boundary logic
-        sprite.setData('belowBoundary', true);
+        particle.setBounce(0.95); // Some energy loss on collision
+        particle.setCollideWorldBounds(true);
         
-        sprites.push(sprite);
+        particles.push(particle);
       }
+      
+      // Enable collisions between particles
+      this.physics.add.collider(particles, particles);
 
-      this.physics.add.collider(sprites, sprites);
-
-      // Stats display (moved up to make room for estimation panel)
-      statsText = this.add.text(10, 400, '', {
-        fontSize: '13px',
+      // ═══════════════════════════════════════════════════════════════════════════
+      // STATS DISPLAY
+      // ═══════════════════════════════════════════════════════════════════════════
+      statsText = this.add.text(10, 380, '', {
+        fontSize: '12px',
         fontFamily: 'monospace',
         color: '#aaddff',
       });
-      
-      // === KINETIC THEORY ESTIMATION PANEL (STATIC - based on initial conditions) ===
-      
-      // Calculate predictions ONCE based on initial conditions
-      const boxHeight = 600 - boundaryY - size;
-      const initialState: SimulationState = {
-        N: count,
-        N0: count,
-        totalEnergy: initialTemperature * count,
-        escapeVelocity: Math.abs(escapeVelocity),
-        boxHeight: boxHeight,
-        elapsedTime: 0,
-      };
-      const est = calculateEstimates(initialState);
+
+      // ═══════════════════════════════════════════════════════════════════════════
+      // JEANS ESCAPE PHYSICS PANEL (bottom)
+      // ═══════════════════════════════════════════════════════════════════════════
       
       // Panel background
       estimationPanel = this.add.graphics();
@@ -243,186 +282,157 @@ export function menu(): Phaser.Types.Scenes.SettingsConfig | Phaser.Types.Scenes
       
       // Decorative header line
       estimationPanel.lineStyle(1, 0x2a8aaa, 0.6);
-      estimationPanel.lineBetween(10, 445, 790, 445);
+      estimationPanel.lineBetween(10, 448, 790, 448);
       
       // Panel title
-      this.add.text(10, 425, '⚛ KINETIC THEORY PREDICTIONS (from initial conditions)', {
-        fontSize: '12px',
+      this.add.text(10, 425, '⚛ JEANS ESCAPE PHYSICS', {
+        fontSize: '13px',
         fontFamily: 'JetBrains Mono, Fira Code, monospace',
         color: '#4af0ff',
         fontStyle: 'bold',
       });
       
-      // Formula reference (small)
-      this.add.text(790, 425, 'Maxwell-Boltzmann 2D', {
+      // Formula reference
+      this.add.text(790, 425, 'Maxwell-Boltzmann Distribution', {
         fontSize: '9px',
         fontFamily: 'monospace',
         color: '#3a7a8a',
       }).setOrigin(1, 0);
       
-      // Create estimation text labels (3 columns) - ALL STATIC VALUES
+      // Placeholder content - will be filled with real physics later
       const col1X = 15, col2X = 280, col3X = 545;
-      const startY = 455;
+      const startY = 458;
       const lineHeight = 18;
       
-      // Column 1: Temperature & Speed (STATIC)
-      this.add.text(col1X, startY, '◆ THERMAL PROPERTIES', {
+      // Column 1: Atmospheric parameters
+      this.add.text(col1X, startY, '◆ ATMOSPHERE PROPERTIES', {
         fontSize: '10px', fontFamily: 'monospace', color: '#ff9944', fontStyle: 'bold'
       });
       this.add.text(col1X, startY + lineHeight, 
-        `T₀ = ${formatNumber(est.temperature, 0)} (avg v²)`, {
+        `Temperature: ${planet.temperature} K`, {
         fontSize: '11px', fontFamily: 'monospace', color: '#aaddff'
       });
-      this.add.text(col1X, startY + lineHeight * 2, 
-        `v_th = √(2T) = ${formatNumber(est.thermalSpeed, 1)} px/frame`, {
+      this.add.text(col1X, startY + lineHeight * 2,
+        `Escape Velocity: ${(escVel / 1000).toFixed(2)} km/s`, {
         fontSize: '11px', fontFamily: 'monospace', color: '#aaddff'
       });
-      this.add.text(col1X, startY + lineHeight * 3, 
-        `x = v_esc/v_th = ${formatNumber(est.dimensionlessThreshold, 3)}`, {
+      this.add.text(col1X, startY + lineHeight * 3,
+        `Scale Height: ${(scaleH / 1000).toFixed(1)} km`, {
         fontSize: '11px', fontFamily: 'monospace', color: '#aaddff'
       });
-      this.add.text(col1X, startY + lineHeight * 4, 
-        `v_p=${formatNumber(est.mostProbableSpeed, 0)}  <v>=${formatNumber(est.meanSpeed, 0)}  v_rms=${formatNumber(est.rmsSpeed, 0)}`, {
-        fontSize: '10px', fontFamily: 'monospace', color: '#88aacc'
-      });
-      this.add.text(col1X, startY + lineHeight * 5, 
-        `P(v > v_esc) = ${(est.escapeFraction * 100).toFixed(2)}%`, {
-        fontSize: '11px', fontFamily: 'monospace', color: '#ffaa66'
+      this.add.text(col1X, startY + lineHeight * 4,
+        `[Physics calculations pending]`, {
+        fontSize: '10px', fontFamily: 'monospace', color: '#666666', fontStyle: 'italic'
       });
       
-      // Column 2: Escape Dynamics (STATIC)
-      this.add.text(col2X, startY, '◆ PREDICTED ESCAPE DYNAMICS', {
+      // Column 2: Composition
+      this.add.text(col2X, startY, '◆ ATMOSPHERIC COMPOSITION', {
         fontSize: '10px', fontFamily: 'monospace', color: '#ff9944', fontStyle: 'bold'
       });
-      this.add.text(col2X, startY + lineHeight, 
-        `dN/dt|₀ ≈ -${formatNumber(est.escapeRate, 3)} particles/s`, {
-        fontSize: '11px', fontFamily: 'monospace', color: '#aaddff'
+      let row = 1;
+      for (const [symbol, fraction] of Object.entries(planet.composition)) {
+        const element = ELEMENTS[symbol];
+        if (element) {
+          this.add.text(col2X, startY + lineHeight * row,
+            `${element.symbol}: ${(fraction * 100).toFixed(1)}% (${element.mass.toFixed(1)} u)`, {
+            fontSize: '11px', fontFamily: 'monospace', color: '#aaddff'
+          });
+          row++;
+        }
+      }
+      
+      // Column 3: Escape dynamics (placeholder)
+      this.add.text(col3X, startY, '◆ ESCAPE DYNAMICS', {
+        fontSize: '10px', fontFamily: 'monospace', color: '#ff9944', fontStyle: 'bold'
       });
-      this.add.text(col2X, startY + lineHeight * 2, 
-        `τ (decay const) = ${formatTime(est.decayTimeConstant)}`, {
-        fontSize: '11px', fontFamily: 'monospace', color: '#aaddff'
+      this.add.text(col3X, startY + lineHeight,
+        `[To be calculated]`, {
+        fontSize: '11px', fontFamily: 'monospace', color: '#666666', fontStyle: 'italic'
       });
-      this.add.text(col2X, startY + lineHeight * 3, 
-        `t½ = τ·ln(2) = ${formatTime(est.halfLife)}`, {
-        fontSize: '11px', fontFamily: 'monospace', color: '#aaddff'
-      });
-      this.add.text(col2X, startY + lineHeight * 4, 
-        `N(t) = N₀·exp(-t/τ)`, {
-        fontSize: '11px', fontFamily: 'monospace', color: '#88ff88'
-      });
-      this.add.text(col2X, startY + lineHeight * 5, 
-        `Exponential decay model`, {
+      this.add.text(col3X, startY + lineHeight * 2,
+        `Jeans parameter λ = GMm/(kTr)`, {
         fontSize: '10px', fontFamily: 'monospace', color: '#88aacc'
       });
-      
-      // Column 3: Energy Transport (STATIC)
-      this.add.text(col3X, startY, '◆ ENERGY TRANSPORT', {
-        fontSize: '10px', fontFamily: 'monospace', color: '#ff9944', fontStyle: 'bold'
+      this.add.text(col3X, startY + lineHeight * 3,
+        `Escape flux φ ~ n·v·exp(-λ)`, {
+        fontSize: '10px', fontFamily: 'monospace', color: '#88aacc'
       });
-      this.add.text(col3X, startY + lineHeight, 
-        `<E>_esc = ${formatNumber(est.meanEscapeEnergy, 0)} (escaping particles)`, {
-        fontSize: '11px', fontFamily: 'monospace', color: '#aaddff'
-      });
-      this.add.text(col3X, startY + lineHeight * 2, 
-        `<E>_bulk = ${formatNumber(est.temperature, 0)} (bulk average)`, {
-        fontSize: '11px', fontFamily: 'monospace', color: '#aaddff'
-      });
-      const energyBiasRatio = est.temperature > 0 ? est.meanEscapeEnergy / est.temperature : 0;
-      this.add.text(col3X, startY + lineHeight * 3, 
-        `Energy bias: ${formatNumber(energyBiasRatio, 2)}× bulk avg`, {
-        fontSize: '11px', fontFamily: 'monospace', color: '#aaddff'
-      });
-      this.add.text(col3X, startY + lineHeight * 4, 
-        `dE/dt|₀ ≈ -${formatNumber(est.energyLossRate, 1)} energy/s`, {
-        fontSize: '11px', fontFamily: 'monospace', color: '#ff8888'
-      });
-      const coolingText = energyBiasRatio > 1.5 
-        ? '↳ Hot particles preferentially escape → cooling'
-        : '↳ Near-threshold regime';
-      const coolingColor = energyBiasRatio > 1.5 ? '#66ccff' : '#88aacc';
-      this.add.text(col3X, startY + lineHeight * 5, coolingText, {
-        fontSize: '10px', fontFamily: 'monospace', color: coolingColor
+      this.add.text(col3X, startY + lineHeight * 4,
+        `Lighter molecules escape faster`, {
+        fontSize: '10px', fontFamily: 'monospace', color: '#88ff88'
       });
     },
-    update() {
-      // Process each particle for boundary logic
-      for (let i = sprites.length - 1; i >= 0; i--) {
-        const sprite = sprites[i];
-        const body = sprite.body as Phaser.Physics.Arcade.Body;
+    update(time: number, delta: number) {
+      // Update elapsed time
+      elapsedTime += delta / 1000; // Convert to seconds
+      
+      // ═══════════════════════════════════════════════════════════════════════════
+      // CHECK FOR ESCAPED PARTICLES
+      // ═══════════════════════════════════════════════════════════════════════════
+      for (let i = particles.length - 1; i >= 0; i--) {
+        const particle = particles[i];
+        const body = particle.body as Phaser.Physics.Arcade.Body;
         if (!body) continue;
-
-        const isBelowBoundary = sprite.getData('belowBoundary');
         
-        // Check if particle is trying to cross the boundary from below
-        if (isBelowBoundary && sprite.y <= boundaryY + size / 2) {
-          // Check if particle has enough upward velocity to escape
-          if (body.velocity.y <= escapeVelocity) {
-            // Particle has enough energy - allow it to pass through
-            sprite.setData('belowBoundary', false);
-            sprite.setCollideWorldBounds(false); // Now it can leave the world
-            
-            // Visual feedback - make it glow brighter as it escapes
-            sprite.setTint(0xffff88);
-            sprite.setAlpha(0.9);
-          } else {
-            // Particle doesn't have enough energy - bounce back
-            body.velocity.y = Math.abs(body.velocity.y); // Reflect downward
-            sprite.y = boundaryY + size / 2 + 1; // Push back below boundary
-          }
-        }
-
-        // Check if escaped particle is out of sight - destroy it
-        if (!isBelowBoundary && sprite.y < -50) {
-          // Subtract this particle's energy from the target (system cools)
-          const particleEnergy = body.velocity.x ** 2 + body.velocity.y ** 2;
-          targetTotalEnergy -= particleEnergy;
+        // If particle has escaped to space (above exosphere and still going up)
+        if (particle.y < -100) {
+          const element = particle.getData('element');
+          console.log(`${element} molecule escaped!`);
           
-          sprite.destroy();
-          sprites.splice(i, 1);
+          particle.destroy();
+          particles.splice(i, 1);
           escapedCount++;
         }
       }
-
-      // Update boundary glow based on activity near boundary
-      const nearBoundary = sprites.filter(s => {
-        const body = s.body as Phaser.Physics.Arcade.Body;
-        return s.y < boundaryY + 100 && body && body.velocity.y < -200;
-      }).length;
       
-      boundaryGlow.clear();
-      const glowIntensity = Math.min(0.5, 0.15 + nearBoundary * 0.05);
-      boundaryGlow.lineStyle(12, 0xff6600, glowIntensity);
-      boundaryGlow.lineBetween(0, boundaryY, 800, boundaryY);
-      boundaryGlow.lineStyle(6, 0xff8800, glowIntensity + 0.1);
-      boundaryGlow.lineBetween(0, boundaryY, 800, boundaryY);
-
-      // Throttled operations - once per second
+      // ═══════════════════════════════════════════════════════════════════════════
+      // SIMPLE GRAVITY - Pull particles toward planet
+      // ═══════════════════════════════════════════════════════════════════════════
+      const gravityStrength = 50; // Pixels per second^2
+      
+      for (const particle of particles) {
+        const body = particle.body as Phaser.Physics.Arcade.Body;
+        if (!body) continue;
+        
+        // Apply downward gravity
+        body.velocity.y += gravityStrength * (delta / 1000);
+        
+        // Prevent particles from going below visible atmosphere
+        if (particle.y > 400) {
+          particle.y = 400;
+          body.velocity.y = -Math.abs(body.velocity.y) * 0.8; // Bounce back up
+        }
+      }
+      
+      // ═══════════════════════════════════════════════════════════════════════════
+      // UPDATE STATS (throttled)
+      // ═══════════════════════════════════════════════════════════════════════════
       frameCount++;
       if (frameCount >= updateInterval) {
         frameCount = 0;
-
-        // Energy management: clamp velocities and redistribute excess energy
-        const excessEnergy = clampVelocitiesAndGetExcess();
-        if (excessEnergy > 0) {
-          distributeEnergy(excessEnergy);
+        
+        const remaining = particles.length;
+        const { avgSpeed, maxSpeed } = getVelocityStats();
+        const percentEscaped = ((escapedCount / particleCount) * 100).toFixed(1);
+        
+        // Count particles by element
+        const elementCounts: Record<string, number> = {};
+        for (const particle of particles) {
+          const element = particle.getData('element');
+          elementCounts[element] = (elementCounts[element] || 0) + 1;
         }
-
-        // Maintain energy - add energy if system has cooled below target
-        maintainEnergy();
-
-        // Update stats
-        const remaining = sprites.length;
-        const temperature = getTemperature();
-        const { avgSpeed, stdDev } = getVelocityStats();
-        const percentEvaporated = ((escapedCount / count) * 100).toFixed(1);
+        
+        const compositionStr = Object.entries(elementCounts)
+          .sort((a, b) => b[1] - a[1])
+          .slice(0, 4)
+          .map(([sym, count]) => `${sym}:${count}`)
+          .join(' ');
         
         statsText.setText(
-          `Particles: ${remaining}/${count} (${percentEvaporated}% evaporated)  |  ` +
-          `Temp: ${temperature.toFixed(0)} |  ` +
-          `Speed: ${avgSpeed.toFixed(0)} ± ${stdDev.toFixed(0)}`
+          `Particles: ${remaining}/${particleCount} (${percentEscaped}% escaped)  |  ` +
+          `Time: ${elapsedTime.toFixed(1)}s\n` +
+          `Avg Speed: ${avgSpeed.toFixed(0)} px/s  |  Max: ${maxSpeed.toFixed(0)}  |  ${compositionStr}`
         );
-        
-        // Kinetic theory panel is STATIC - no updates here
       }
     },
   }
