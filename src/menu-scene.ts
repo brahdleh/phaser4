@@ -6,17 +6,41 @@ export function menu(): Phaser.Types.Scenes.SettingsConfig | Phaser.Types.Scenes
   // SIMULATION CONFIGURATION
   // ═══════════════════════════════════════════════════════════════════════════════
   
-  // Select planet (Earth-like for now)
+  // ──────────────────────────────────────────────────────────────────────────────
+  // PLANET SELECTION - Change this to simulate different worlds!
+  // ──────────────────────────────────────────────────────────────────────────────
+  // Available: MARS_LIKE, EARTH_LIKE, SUPER_EARTH, HOT_JUPITER, MINI_NEPTUNE, ICE_GIANT
   const planet = PLANETS.EARTH_LIKE;
+  
+  // ──────────────────────────────────────────────────────────────────────────────
+  // SCALE FACTORS (Real physics → Game pixels)
+  // ──────────────────────────────────────────────────────────────────────────────
+  // 
+  // Physical Accuracy:
+  // ✓ Gravitational acceleration: g = GM/r² (real physics)
+  // ✓ Thermal velocities: v_rms = √(3kT/m) (Maxwell-Boltzmann distribution)
+  // ✓ Escape velocity: v_esc = √(2GM/r) (real physics)
+  // ✓ Mass-dependent collisions: Lighter molecules bounce more
+  // ✓ Jeans parameter: λ = GMm/(kTr) (atmospheric retention)
+  // 
+  // For gameplay visibility, we use accelerated time and compressed space:
+  // ──────────────────────────────────────────────────────────────────────────────
+  
+  // We represent the atmosphere in 400 pixels of vertical space
+  // Using a smaller scale (more km per pixel) gives more energetic motion
+  const distanceScale = 400 / 50000; // pixels per meter (400 px = 50 km atmosphere)
+  
+  // Time is sped up for gameplay - 1 real second = timeAcceleration simulated seconds
+  const timeAcceleration = 50; // Balanced for visible motion without being too fast
   
   // Particle settings
   const particleSize = 12;
-  const particleCount = 150; // Smaller number for atmospheric escape simulation
+  const particleCount = 300; // Smaller number for atmospheric escape simulation
   
   // Visual planet settings
-  const planetCenterY = 700; // Center below visible canvas
-  const planetRadius = 800; // Large radius so we see a gentle curve
-  const atmosphereHeight = 400; // Height of atmosphere layer
+  const planetCenterY = 600; // Center below visible canvas
+  const planetRadius = 600; // Large radius so we see a gentle curve
+  const atmosphereHeight = 400; // Height of atmosphere layer (represents ~500 km)
   const exosphereY = planetCenterY - planetRadius - atmosphereHeight; // Where particles can escape
   
   // State management
@@ -38,9 +62,35 @@ export function menu(): Phaser.Types.Scenes.SettingsConfig | Phaser.Types.Scenes
   // HELPER FUNCTIONS
   // ═══════════════════════════════════════════════════════════════════════════════
   
+  /** Convert real velocity (m/s) to game velocity (pixels/second) */
+  function realVelocityToGame(velocityMS: number): number {
+    // velocity_pixels/s = (m/s) × (pixels/m) × (time_acceleration)
+    return velocityMS * distanceScale * timeAcceleration;
+  }
+  
+  /** Convert real acceleration (m/s²) to game acceleration (pixels/s²) */
+  function realAccelerationToGame(accelMS2: number): number {
+    // accel_pixels/s² = (m/s²) × (pixels/m) × (time_acceleration²)
+    return accelMS2 * distanceScale * timeAcceleration * timeAcceleration;
+  }
+  
+  /** Get exosphere altitude (m) - where atmospheric escape occurs */
+  function getExosphereAltitude(): number {
+    // Exosphere altitude is roughly where atmospheric density becomes negligible
+    // Approximation: ~10 scale heights above surface
+    const scaleHeight = calculateScaleHeight();
+    return planet.radius + (10 * scaleHeight);
+  }
+  
   /** Calculate escape velocity at exosphere (m/s) */
   function calculateEscapeVelocity(): number {
-    return Math.sqrt(2 * PHYSICS.G * planet.mass / (planet.radius + atmosphereHeight));
+    const r = getExosphereAltitude();
+    return Math.sqrt(2 * PHYSICS.G * planet.mass / r);
+  }
+  
+  /** Calculate surface gravity (m/s²) */
+  function calculateSurfaceGravity(): number {
+    return PHYSICS.G * planet.mass / (planet.radius ** 2);
   }
   
   /** Calculate scale height of atmosphere (m) */
@@ -66,6 +116,53 @@ export function menu(): Phaser.Types.Scenes.SettingsConfig | Phaser.Types.Scenes
     }
     
     return totalFraction > 0 ? totalMass / totalFraction : 28 * PHYSICS.u; // Default to N2
+  }
+  
+  /** Calculate thermal velocity for a given mass (m/s) using Maxwell-Boltzmann */
+  function calculateThermalVelocity(massAMU: number): number {
+    const massKg = massAMU * PHYSICS.u;
+    // RMS velocity: v_rms = sqrt(3kT/m)
+    return Math.sqrt(3 * PHYSICS.k_B * planet.temperature / massKg);
+  }
+  
+  /** Add thermal energy to maintain atmospheric temperature (represents solar + surface heating) */
+  function thermalizeAtmosphere(delta: number): void {
+    // Each particle should maintain its thermal energy on average
+    // This simulates continuous heating from solar radiation + surface IR
+    
+    for (const particle of particles) {
+      const body = particle.body as Phaser.Physics.Arcade.Body;
+      if (!body) continue;
+      
+      const mass = particle.getData('mass');
+      if (!mass) continue;
+      
+      // Calculate expected thermal velocity for this element
+      const targetThermalVelocityMS = calculateThermalVelocity(mass);
+      const targetThermalVelocityGame = realVelocityToGame(targetThermalVelocityMS);
+      
+      const currentSpeed = body.velocity.length();
+      
+      // If particle is significantly below thermal energy, add a random kick
+      // This represents collisions with hot surface molecules or absorption of radiation
+      if (currentSpeed < targetThermalVelocityGame * 0.6) {
+        // Stronger heating near the surface (y > 350), weaker in upper atmosphere
+        const heatingStrength = particle.y > 350 ? 1.0 : 0.3;
+        
+        // Add random thermal kick
+        const kickAngle = Math.random() * Math.PI * 2;
+        const kickMagnitude = targetThermalVelocityGame * 0.2 * heatingStrength;
+        
+        body.velocity.x += Math.cos(kickAngle) * kickMagnitude;
+        body.velocity.y += Math.sin(kickAngle) * kickMagnitude;
+      }
+      
+      // Cap maximum velocity to prevent runaway (represents collision-limited energy)
+      const maxSpeed = targetThermalVelocityGame * 3; // Allow high-energy tail
+      if (currentSpeed > maxSpeed) {
+        body.velocity.normalize().scale(maxSpeed);
+      }
+    }
   }
   
   /** Get velocity statistics for display */
@@ -95,13 +192,17 @@ export function menu(): Phaser.Types.Scenes.SettingsConfig | Phaser.Types.Scenes
     key: 'MenuScene',
     preload() {
       // Create particle textures for different elements
+      // Size scales with mass (lighter = smaller, heavier = larger)
       for (const [symbol, element] of Object.entries(ELEMENTS)) {
+        const massScale = Math.cbrt(element.mass / 28); // Cube root for volume scaling, normalized to N2
+        const size = Math.max(8, Math.min(20, particleSize * massScale));
+        
         const graphics = this.make.graphics();
         graphics.fillStyle(element.color, 0.7);
-        graphics.fillCircle(particleSize / 2, particleSize / 2, particleSize / 2);
+        graphics.fillCircle(size / 2, size / 2, size / 2);
         graphics.fillStyle(element.color, 0.4);
-        graphics.fillCircle(particleSize / 2 - 2, particleSize / 2 - 2, particleSize / 4);
-        graphics.generateTexture(`particle_${symbol}`, particleSize, particleSize);
+        graphics.fillCircle(size / 2 - 1, size / 2 - 1, size / 4);
+        graphics.generateTexture(`particle_${symbol}`, size, size);
         graphics.destroy();
       }
     },
@@ -188,13 +289,22 @@ export function menu(): Phaser.Types.Scenes.SettingsConfig | Phaser.Types.Scenes
         fontStyle: 'bold',
       });
       
+      this.add.text(790, 10, planet.description, {
+        fontSize: '10px',
+        fontFamily: 'monospace',
+        color: '#88aacc',
+      }).setOrigin(1, 0);
+      
       const escVel = calculateEscapeVelocity();
       const scaleH = calculateScaleHeight();
+      const surfaceG = calculateSurfaceGravity();
+      const exosphereAlt = getExosphereAltitude();
       
       this.add.text(10, 35, 
         `Mass: ${(planet.mass / UNITS.EARTH_MASS).toFixed(2)} M⊕  |  ` +
         `Radius: ${(planet.radius / UNITS.EARTH_RADIUS).toFixed(2)} R⊕  |  ` +
-        `Temp: ${planet.temperature} K`, {
+        `Temp: ${planet.temperature} K  |  ` +
+        `g: ${surfaceG.toFixed(2)} m/s²`, {
         fontSize: '11px',
         fontFamily: 'monospace',
         color: '#88ccff',
@@ -202,10 +312,18 @@ export function menu(): Phaser.Types.Scenes.SettingsConfig | Phaser.Types.Scenes
       
       this.add.text(10, 52,
         `Escape Velocity: ${(escVel / 1000).toFixed(2)} km/s  |  ` +
-        `Scale Height: ${(scaleH / 1000).toFixed(1)} km`, {
+        `Scale Height: ${(scaleH / 1000).toFixed(1)} km  |  ` +
+        `Exosphere: ${((exosphereAlt - planet.radius) / 1000).toFixed(0)} km`, {
         fontSize: '11px',
         fontFamily: 'monospace',
         color: '#88ccff',
+      });
+      
+      this.add.text(10, 69,
+        `Energy: Solar + Surface IR (${planet.temperature} K)  |  Time Scale: ${timeAcceleration}× accelerated`, {
+        fontSize: '10px',
+        fontFamily: 'monospace',
+        color: '#ffaa66',
       });
 
       // ═══════════════════════════════════════════════════════════════════════════
@@ -243,15 +361,33 @@ export function menu(): Phaser.Types.Scenes.SettingsConfig | Phaser.Types.Scenes
         particle.setData('element', selectedSymbol);
         particle.setData('mass', element.mass);
         
-        // Initial random velocity (thermal motion)
+        // Set physics mass based on atomic mass (affects collision momentum transfer)
+        const body = particle.body as Phaser.Physics.Arcade.Body;
+        if (body) {
+          body.mass = element.mass; // Use atomic mass units directly
+          body.immovable = false; // All particles can be pushed
+          body.setDamping(true);
+          body.setDrag(0.98); // Very slight drag to prevent infinite acceleration
+        }
+        
+        // Initial random velocity (thermal motion from Maxwell-Boltzmann distribution)
         const angle = Math.random() * Math.PI * 2;
-        const speed = 50 + Math.random() * 150; // Placeholder speeds for now
+        
+        // Calculate real thermal velocity for this element (RMS velocity)
+        const thermalVelocityMS = calculateThermalVelocity(element.mass);
+        
+        // Convert to game units
+        const thermalVelocityGame = realVelocityToGame(thermalVelocityMS);
+        
+        // Apply random magnitude following thermal distribution (0.5 to 1.5 × RMS)
+        const speed = thermalVelocityGame * (0.5 + Math.random());
+        
         particle.setVelocity(
           Math.cos(angle) * speed,
           Math.sin(angle) * speed
         );
         
-        particle.setBounce(0.95); // Some energy loss on collision
+        particle.setBounce(0.99); // Highly elastic collisions
         particle.setCollideWorldBounds(true);
         
         particles.push(particle);
@@ -309,24 +445,32 @@ export function menu(): Phaser.Types.Scenes.SettingsConfig | Phaser.Types.Scenes
         fontSize: '10px', fontFamily: 'monospace', color: '#ff9944', fontStyle: 'bold'
       });
       this.add.text(col1X, startY + lineHeight, 
-        `Temperature: ${planet.temperature} K`, {
+        `Temperature: ${planet.temperature} K (exosphere)`, {
         fontSize: '11px', fontFamily: 'monospace', color: '#aaddff'
       });
       this.add.text(col1X, startY + lineHeight * 2,
-        `Escape Velocity: ${(escVel / 1000).toFixed(2)} km/s`, {
+        `Surface Gravity: ${surfaceG.toFixed(2)} m/s²`, {
         fontSize: '11px', fontFamily: 'monospace', color: '#aaddff'
       });
       this.add.text(col1X, startY + lineHeight * 3,
         `Scale Height: ${(scaleH / 1000).toFixed(1)} km`, {
         fontSize: '11px', fontFamily: 'monospace', color: '#aaddff'
       });
+      
+      // Calculate example thermal velocities
+      const v_H2 = calculateThermalVelocity(ELEMENTS.H2.mass);
+      const v_N2 = calculateThermalVelocity(ELEMENTS.N2.mass);
       this.add.text(col1X, startY + lineHeight * 4,
-        `[Physics calculations pending]`, {
-        fontSize: '10px', fontFamily: 'monospace', color: '#666666', fontStyle: 'italic'
+        `v_th: H₂=${(v_H2/1000).toFixed(2)} km/s, N₂=${(v_N2/1000).toFixed(2)} km/s`, {
+        fontSize: '10px', fontFamily: 'monospace', color: '#88aacc'
+      });
+      this.add.text(col1X, startY + lineHeight * 5,
+        `Heating: Surface IR + Solar UV`, {
+        fontSize: '10px', fontFamily: 'monospace', color: '#ffaa66'
       });
       
-      // Column 2: Composition
-      this.add.text(col2X, startY, '◆ ATMOSPHERIC COMPOSITION', {
+      // Column 2: Composition & Energy
+      this.add.text(col2X, startY, '◆ COMPOSITION & ENERGY', {
         fontSize: '10px', fontFamily: 'monospace', color: '#ff9944', fontStyle: 'bold'
       });
       let row = 1;
@@ -338,28 +482,49 @@ export function menu(): Phaser.Types.Scenes.SettingsConfig | Phaser.Types.Scenes
             fontSize: '11px', fontFamily: 'monospace', color: '#aaddff'
           });
           row++;
+          if (row > 4) break; // Limit to 4 rows
         }
       }
       
-      // Column 3: Escape dynamics (placeholder)
+      // Add energy balance info
+      this.add.text(col2X, startY + lineHeight * 5,
+        `Energy In: Solar + Surface IR`, {
+        fontSize: '10px', fontFamily: 'monospace', color: '#88ff88'
+      });
+      this.add.text(col2X, startY + lineHeight * 6,
+        `Energy Out: Atmospheric escape`, {
+        fontSize: '10px', fontFamily: 'monospace', color: '#ff8888'
+      });
+      
+      // Column 3: Escape dynamics
       this.add.text(col3X, startY, '◆ ESCAPE DYNAMICS', {
         fontSize: '10px', fontFamily: 'monospace', color: '#ff9944', fontStyle: 'bold'
       });
       this.add.text(col3X, startY + lineHeight,
-        `[To be calculated]`, {
-        fontSize: '11px', fontFamily: 'monospace', color: '#666666', fontStyle: 'italic'
+        `v_escape = ${(escVel / 1000).toFixed(2)} km/s`, {
+        fontSize: '11px', fontFamily: 'monospace', color: '#aaddff'
       });
+      
+      // Calculate Jeans parameters for different molecules at exosphere
+      const exosphereR = getExosphereAltitude();
+      const lambda_H2 = (PHYSICS.G * planet.mass * ELEMENTS.H2.mass * PHYSICS.u) / 
+                        (PHYSICS.k_B * planet.temperature * exosphereR);
+      const lambda_N2 = (PHYSICS.G * planet.mass * ELEMENTS.N2.mass * PHYSICS.u) / 
+                        (PHYSICS.k_B * planet.temperature * exosphereR);
+      const lambda_O2 = (PHYSICS.G * planet.mass * ELEMENTS.O2.mass * PHYSICS.u) / 
+                        (PHYSICS.k_B * planet.temperature * exosphereR);
+      
       this.add.text(col3X, startY + lineHeight * 2,
-        `Jeans parameter λ = GMm/(kTr)`, {
+        `λ(H₂) = ${lambda_H2.toFixed(1)}  λ(O₂) = ${lambda_O2.toFixed(1)}  λ(N₂) = ${lambda_N2.toFixed(0)}`, {
         fontSize: '10px', fontFamily: 'monospace', color: '#88aacc'
       });
       this.add.text(col3X, startY + lineHeight * 3,
-        `Escape flux φ ~ n·v·exp(-λ)`, {
-        fontSize: '10px', fontFamily: 'monospace', color: '#88aacc'
+        `Jeans parameter: λ = GMm/(kTr)`, {
+        fontSize: '10px', fontFamily: 'monospace', color: '#888888'
       });
       this.add.text(col3X, startY + lineHeight * 4,
-        `Lighter molecules escape faster`, {
-        fontSize: '10px', fontFamily: 'monospace', color: '#88ff88'
+        `λ>15: stable  |  3<λ<15: slow loss  |  λ<3: rapid loss`, {
+        fontSize: '9px', fontFamily: 'monospace', color: '#88ff88'
       });
     },
     update(time: number, delta: number) {
@@ -386,23 +551,31 @@ export function menu(): Phaser.Types.Scenes.SettingsConfig | Phaser.Types.Scenes
       }
       
       // ═══════════════════════════════════════════════════════════════════════════
-      // SIMPLE GRAVITY - Pull particles toward planet
+      // GRAVITY - Pull particles toward planet (using real physics)
       // ═══════════════════════════════════════════════════════════════════════════
-      const gravityStrength = 50; // Pixels per second^2
+      
+      // Calculate real surface gravity and convert to game units
+      const surfaceGravityMS2 = calculateSurfaceGravity();
+      const gravityGame = realAccelerationToGame(surfaceGravityMS2);
       
       for (const particle of particles) {
         const body = particle.body as Phaser.Physics.Arcade.Body;
         if (!body) continue;
         
-        // Apply downward gravity
-        body.velocity.y += gravityStrength * (delta / 1000);
+        // Apply downward gravity (in pixels per second, adjusted by delta time)
+        body.velocity.y += gravityGame * (delta / 1000);
         
-        // Prevent particles from going below visible atmosphere
+        // Prevent particles from going below visible atmosphere (surface)
         if (particle.y > 400) {
           particle.y = 400;
-          body.velocity.y = -Math.abs(body.velocity.y) * 0.8; // Bounce back up
+          body.velocity.y = -Math.abs(body.velocity.y); // Bounce back up
         }
       }
+      
+      // ═══════════════════════════════════════════════════════════════════════════
+      // THERMAL ENERGY INPUT - Maintain temperature (solar + surface heating)
+      // ═══════════════════════════════════════════════════════════════════════════
+      thermalizeAtmosphere(delta);
       
       // ═══════════════════════════════════════════════════════════════════════════
       // UPDATE STATS (throttled)
